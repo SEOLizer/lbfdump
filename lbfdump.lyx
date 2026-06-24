@@ -1,32 +1,26 @@
-/// lbfdump — objdump-style Inspektor fuer LBF\0-IR-Bytecode (Lyx Binary Format).
-/// Liest den Header, die String-Tabelle, die Funktionstabelle und den Code-Bereich.
-/// Phase 1: Header + Metadaten (kein Disassembler). Flags objdump-konform.
+/// lbfdump — objdump-style inspector for LBF binaries.
+/// Magic-dispatch: "LYX!" -> native genesis container (Format C), "LBF\0" -> IR bytecode (Format D).
 //
-// LBF-Header-Layout (verifiziert gegen aurum/src/lbf_writer.lyx):
-//   0x00  char[4]  magic        "LYX!" (4C 59 58 21)
-//   0x04  u32      version      = 1
-//   0x08  u32      entry_idx    Index der Entry-Funktion (main) in der Funktionstabelle
-//   0x0C  u32      strtab_off   Offset String-Tabelle (immer 0x40)
-//   0x10  u32      strtab_size  Groesse String-Tabelle (Summe null-terminierter Namen)
-//   0x14  u32      functab_off  Offset Funktionstabelle (= strtab_off + strtab_size)
-//   0x18  u32      func_count   Anzahl Funktionen
-//   0x1C  u32      code_off     Offset Code-Bereich (= functab_off + func_count*24)
-//   0x20  u32      field6       (noch nicht entschluesselt; +9/Funktion)
-//   0x24  u32      file_size    Gesamtgroesse der Datei
+// Canonical layout constants are imported from the compiler (lbf_layout.lyx) so the tool
+// cannot drift from the format: LBF_H_* (block header), GEN_P_* (genesis payload), LBF_TLV_*,
+// LBF_SECT_*, LBF_ARCH_*, LBF_MAGIC_* (= LYX!), LBF_BLOCK_SIZE, LBF_HEADER_SIZE.
 //
-// Funktions-Deskriptor (24 Byte) @ functab_off + i*24:
-//   +0x00 u32      name_off     Offset des Namens in der String-Tabelle
-//   +0x04 ...      (uebrige Felder noch nicht entschluesselt)
+// LYX! native (Format C): block-based, every 4096-byte block = 64-byte header + 4032 payload.
+//   Genesis payload at file+64 (GEN_P_* offsets). Machine code in .text blocks. TLV pool @ +128.
+// LBF\0 IR (Format D, `lyxc --emit=lbf`): 64-byte header@0 + string pool + 24-byte func table
+//   + 20-byte IR instructions. Disassembled via lbf_opcodes.tsv / lbf_builtins.tsv.
 
 unit lbfdump;
 
 import src.std.io;
 import src.std.string;
+import src.std.lyxos.lbf_layout;
 
-con LBF_MAGIC_0: int64 := 0x4C;   // 'L'
-con LBF_MAGIC_1: int64 := 0x59;   // 'Y'
-con LBF_MAGIC_2: int64 := 0x58;   // 'X'
-con LBF_MAGIC_3: int64 := 0x21;   // '!'
+// ── IR-format (LBF\0) magic + header offsets (src/lbf_writer.lyx) ─────────────
+con IR_MAGIC_0: int64 := 0x4C;   // 'L'
+con IR_MAGIC_1: int64 := 0x42;   // 'B'
+con IR_MAGIC_2: int64 := 0x46;   // 'F'
+con IR_MAGIC_3: int64 := 0x00;   // '\0'
 
 con HDR_VERSION:     int64 := 0x04;
 con HDR_ENTRY_IDX:   int64 := 0x08;
@@ -35,18 +29,16 @@ con HDR_STRTAB_SIZE: int64 := 0x10;
 con HDR_FUNCTAB_OFF: int64 := 0x14;
 con HDR_FUNC_COUNT:  int64 := 0x18;
 con HDR_CODE_OFF:    int64 := 0x1C;
-con HDR_FIELD6:      int64 := 0x20;
-con HDR_FILE_SIZE:   int64 := 0x24;
+con HDR_INSTR_LEN:   int64 := 0x20;
+con HDR_RELOC_OFF:   int64 := 0x24;
 
 con FUNC_DESC_SIZE:  int64 := 24;
 con FUNC_NAME_OFF:   int64 := 0x00;
 
-// rd16: little-endian uint16 an buf+off.
+// ── Low-level readers ─────────────────────────────────────────────────────────
 fn rd16(buf: int64, off: int64): int64 {
     return (peek8(buf + off) & 0xFF) | ((peek8(buf + off + 1) & 0xFF) << 8);
 }
-
-// rd32: little-endian uint32 an buf+off.
 fn rd32(buf: int64, off: int64): int64 {
     return  (peek8(buf + off)            & 0xFF)
          | ((peek8(buf + off + 1) & 0xFF) << 8)
@@ -54,114 +46,248 @@ fn rd32(buf: int64, off: int64): int64 {
          | ((peek8(buf + off + 3) & 0xFF) << 24);
 }
 
-// checkMagic: true wenn buf mit "LBF\0" beginnt.
-fn checkMagic(buf: int64): bool {
-    return peek8(buf)     == LBF_MAGIC_0 &&
-           peek8(buf + 1) == LBF_MAGIC_1 &&
-           peek8(buf + 2) == LBF_MAGIC_2 &&
-           peek8(buf + 3) == LBF_MAGIC_3;
-}
-
-// printHex8: int64 als 0x-praefixiertes, 8-stelliges Hex ausgeben.
-fn printHex8(n: int64): void {
+// printHexW: "0x" + `nibbles` hex digits of val.
+fn printHexW(val: int64, nibbles: int64): void {
     PrintStr("0x");
-    var shift: int64 := 28;
-    while (shift >= 0) {
-        var nib: int64 := (n >> shift) & 0xF;
-        if (nib < 10) { PrintChar(48 + nib); }
-        else          { PrintChar(87 + nib); }   // 'a'..'f'
-        shift := shift - 4;
+    var i: int64 := nibbles - 1;
+    while (i >= 0) {
+        var nib: int64 := (val >> (i * 4)) & 0xF;
+        if (nib < 10) { PrintChar(48 + nib); } else { PrintChar(87 + nib); }
+        i := i - 1;
     }
 }
 
-// printName: null-terminierten Namen ab strtab+off ausgeben.
-fn printName(strtab: int64, off: int64): void {
-    var p: int64 := strtab + off;
-    while (peek8(p) != 0) { PrintChar(peek8(p)); p := p + 1; }
+// printName: null-terminated name at base+off (cap 64).
+fn printName(base: int64, off: int64): void {
+    var p: int64 := base + off;
+    var n: int64 := 0;
+    while (peek8(p) != 0 && n < 64) { PrintChar(peek8(p)); p := p + 1; n := n + 1; }
 }
 
-// dumpFileHeader: objdump -f — Genesis/Header-Felder des LBF\0-Containers.
-fn dumpFileHeader(buf: int64): void {
-    PrintStrLn("=== LBF File Header ===");
+fn numDigits(n: int64): int64 {
+    if (n == 0) { return 1; }
+    var d: int64 := 0; var v: int64 := n;
+    while (v > 0) { d := d + 1; v := v / 10; }
+    return d;
+}
+
+// detectFormat: 1 = LYX! native, 0 = LBF\0 IR, -1 = unknown.
+fn detectFormat(buf: int64): int64 {
+    if (peek8(buf)   == LBF_MAGIC_0 && peek8(buf+1) == LBF_MAGIC_1 &&
+        peek8(buf+2) == LBF_MAGIC_2 && peek8(buf+3) == LBF_MAGIC_3) { return 1; }
+    if (peek8(buf)   == IR_MAGIC_0 && peek8(buf+1) == IR_MAGIC_1 &&
+        peek8(buf+2) == IR_MAGIC_2 && peek8(buf+3) == IR_MAGIC_3) { return 0; }
+    return 0 - 1;
+}
+
+// ══════════════════════ LYX! NATIVE GENESIS (Format C) ═══════════════════════
+
+fn nat_archStr(a: int64): pchar {
+    if (a == LBF_ARCH_X86_64) { return "x86-64"; }
+    if (a == LBF_ARCH_ARM64)  { return "ARM64"; }
+    if (a == LBF_ARCH_RISCV)  { return "RISC-V"; }
+    return "unknown";
+}
+fn nat_sectTypeStr(t: int64): pchar {
+    if (t == LBF_SECT_TYPE_TEXT)   { return ".text"; }
+    if (t == LBF_SECT_TYPE_RODATA) { return ".rodata"; }
+    if (t == LBF_SECT_TYPE_DATA)   { return ".data"; }
+    if (t == LBF_SECT_TYPE_BSS)    { return ".bss"; }
+    return "?";
+}
+fn nat_sectProtStr(p: int64): pchar {
+    if (p == LBF_SECT_PROT_RX) { return "R/X"; }
+    if (p == LBF_SECT_PROT_R)  { return "R"; }
+    if (p == LBF_SECT_PROT_RW) { return "R/W"; }
+    return "?";
+}
+
+// nat_genesis: objdump -f — Genesis-Header + Compiler-Provenance.
+fn nat_genesis(buf: int64, fsize: int64): void {
+    var pay: int64 := buf + LBF_HEADER_SIZE;
+    PrintStrLn("=== LBF Genesis (LYX! native) ===");
     PrintStr("Magic:        LYX! (4C 59 58 21)\n");
+    PrintStr("Target arch:  "); PrintStrLn(nat_archStr(peek8(pay + GEN_P_TARGET_ARCH) & 0xFF));
+    PrintStr("Entry point:  "); printHexW(peek64(pay + GEN_P_ENTRY_POINT), 16); PrintStr("\n");
+    var fsz: int64 := peek32(pay + GEN_P_FILE_SIZE) & 0xFFFFFFFF;
+    PrintStr("File size:    "); PrintInt(fsz); PrintStr(" bytes (");
+    PrintInt(fsize / LBF_BLOCK_SIZE); PrintStr(" blocks)\n");
+    PrintStr("File CRC32C:  "); printHexW(peek32(pay + GEN_P_FILE_CRC32C) & 0xFFFFFFFF, 8);
+    PrintStr(" (stored)\n");
+    PrintStr("Stack size:   "); PrintInt(peek32(pay + GEN_P_STACK_SIZE) & 0xFFFFFFFF); PrintStr(" bytes\n");
+    PrintStr("Compiler:     "); printName(pay + GEN_P_COMPILER_NAME, 0); PrintStr("\n");
+    var ts: int64 := peek64(pay + GEN_P_COMPILED_AT);
+    PrintStr("Compiled at:  ");
+    if (ts == 0) { PrintStrLn("0 (not set)"); } else { PrintInt(ts); PrintStrLn(" (epoch us)"); }
+    PrintStr("\n");
+}
+
+// nat_tlv: objdump -p — TLV-Pool (KI-Semantik-Register).
+fn nat_tlv(buf: int64): void {
+    var pay:  int64 := buf + LBF_HEADER_SIZE;
+    var used: int64 := peek16(pay + GEN_P_TLV_USED) & 0xFFFF;
+    var tpool: int64 := pay + GEN_P_TLV_POOL;
+    PrintStrLn("=== TLV Pool ===");
+    if (used == 0) { PrintStrLn("  (none)"); PrintStr("\n"); return; }
+    var off: int64 := 0;
+    while (off + 3 <= used) {
+        var tag:  int64 := peek8(tpool + off) & 0xFF;
+        var vlen: int64 := peek16(tpool + off + 1) & 0xFFFF;
+        var vptr: int64 := tpool + off + 3;
+        PrintStr("  ["); printHexW(tag, 2); PrintStr("] ");
+        if (tag == LBF_TLV_HUMAN_INTENT) {
+            PrintStr("Intent: \""); write(1, vptr, vlen); PrintStrLn("\"");
+        } else if (tag == LBF_TLV_DEP_HASH_GRAPH) {
+            PrintStr("Dep Hashes: "); PrintInt(vlen / 32); PrintStrLn(" SHA-256");
+        } else if (tag == LBF_TLV_SYM_INTERFACE) {
+            PrintStrLn("Symbol Interface");
+        } else if (tag == LBF_TLV_ISA_EXTENSIONS) {
+            PrintStr("ISA Extensions: "); printHexW(peek64(vptr), 16); PrintStr("\n");
+        } else if (tag == LBF_TLV_CAPABILITIES) {
+            var caps: int64 := peek64(vptr);
+            PrintStr("Capabilities: "); printHexW(caps, 16);
+            if (caps == 0) { PrintStr(" (none)"); }
+            PrintStr("\n");
+        } else if (tag == LBF_TLV_SOURCE_MAP) {
+            PrintStr("Source Map: "); write(1, vptr, vlen); PrintStr("\n");
+        } else if (tag == LBF_TLV_BUILD_MANIFEST) {
+            PrintStrLn("Build Manifest");
+        } else if (tag == LBF_TLV_LIFECYCLE) {
+            PrintStr("Lifecycle: kind="); printHexW(peek8(vptr) & 0xFF, 2); PrintStr("\n");
+        } else if (tag == LBF_TLV_SECTION_MAP) {
+            var bstart: int64 := peek32(vptr)     & 0xFFFFFFFF;
+            var bcount: int64 := peek16(vptr + 4) & 0xFFFF;
+            var stype:  int64 := peek8(vptr + 6)  & 0xFF;
+            var sprot:  int64 := peek8(vptr + 7)  & 0xFF;
+            PrintStr("Section Map: "); PrintStr(nat_sectTypeStr(stype));
+            PrintStr(" start="); PrintInt(bstart);
+            PrintStr(" count="); PrintInt(bcount);
+            PrintStr(" ("); PrintStr(nat_sectProtStr(sprot)); PrintStrLn(")");
+        } else {
+            PrintStr("(unknown, "); PrintInt(vlen); PrintStrLn(" bytes)");
+        }
+        off := off + 3 + vlen;
+    }
+    PrintStr("\n");
+}
+
+// nat_sections: objdump -h — Block-Inventar (Section pro Block).
+fn nat_sections(buf: int64, fsize: int64): void {
+    var pay:   int64 := buf + LBF_HEADER_SIZE;
+    var total: int64 := fsize / LBF_BLOCK_SIZE;
+    var tb: int64 := peek16(pay + GEN_P_TEXT_BLOCKS)   & 0xFFFF;
+    var rb: int64 := peek16(pay + GEN_P_RODATA_BLOCKS) & 0xFFFF;
+    var db: int64 := peek16(pay + GEN_P_DATA_BLOCKS)   & 0xFFFF;
+    var bb: int64 := peek16(pay + GEN_P_BSS_BLOCKS)    & 0xFFFF;
+
+    PrintStrLn("=== Sections (block inventory) ===");
+    PrintStr("  .text   "); PrintInt(tb); PrintStrLn(" block(s)  R/X");
+    PrintStr("  .rodata "); PrintInt(rb); PrintStrLn(" block(s)  R");
+    PrintStr("  .data   "); PrintInt(db); PrintStrLn(" block(s)  R/W");
+    PrintStr("  .bss    "); PrintInt(bb); PrintStrLn(" block(s)  R/W");
+    PrintStr("Blocks:       "); PrintInt(total); PrintStrLn(" total (incl. Genesis)");
+    PrintStr("\n");
+}
+
+// nat_hex: objdump -s — Hex+ASCII der Block-Payloads (ohne Genesis).
+fn nat_hex(buf: int64, fsize: int64): void {
+    var total: int64 := fsize / LBF_BLOCK_SIZE;
+    PrintStrLn("=== Hex Dump: block payloads ===");
+    var bi: int64 := 1;
+    while (bi < total) {
+        PrintStr("-- Block "); PrintInt(bi); PrintStrLn(" --");
+        var base: int64 := buf + bi * LBF_BLOCK_SIZE + LBF_HEADER_SIZE;
+        var off: int64 := 0;
+        while (off < LBF_PAYLOAD_SIZE) {
+            printHexW(off, 6); PrintStr("  ");
+            var j: int64 := 0;
+            while (j < 16) {
+                PrintHexByte(peek8(base + off + j)); PrintStr(" ");
+                if (j == 7) { PrintStr(" "); }
+                j := j + 1;
+            }
+            PrintStr(" ");
+            j := 0;
+            while (j < 16) {
+                var c: int64 := peek8(base + off + j);
+                if (c >= 32 && c < 127) { PrintChar(c); } else { PrintChar(46); }
+                j := j + 1;
+            }
+            PrintStr("\n");
+            off := off + 16;
+        }
+        bi := bi + 1;
+    }
+    PrintStr("\n");
+}
+
+// ══════════════════════ LBF\0 IR BYTECODE (Format D) ═════════════════════════
+
+fn ir_fileHeader(buf: int64): void {
+    PrintStrLn("=== LBF File Header (LBF\\0 IR) ===");
+    PrintStr("Magic:        LBF\\0 (4C 42 46 00)\n");
     PrintStr("Version:      "); PrintInt(rd32(buf, HDR_VERSION)); PrintStr("\n");
     PrintStr("Entry index:  "); PrintInt(rd32(buf, HDR_ENTRY_IDX)); PrintStr("\n");
     PrintStr("Functions:    "); PrintInt(rd32(buf, HDR_FUNC_COUNT)); PrintStr("\n");
-    PrintStr("Entry point:  "); printHex8(rd32(buf, HDR_CODE_OFF)); PrintStr(" (code start)\n");
-    PrintStr("File size:    "); PrintInt(rd32(buf, HDR_FILE_SIZE)); PrintStr(" bytes\n");
-    PrintStr("\n");
+    PrintStr("Code offset:  "); printHexW(rd32(buf, HDR_CODE_OFF), 8); PrintStr("\n");
+    PrintStr("Instructions: "); PrintInt(rd32(buf, HDR_INSTR_LEN)); PrintStr("\n");
+    PrintStr("File size:    "); PrintInt(rd32(buf, HDR_RELOC_OFF)); PrintStr(" bytes\n\n");
 }
 
-// dumpSections: objdump -h — abgeleitete Sektions-Tabelle (strtab/functab/code).
-fn dumpSections(buf: int64): void {
-    var strtab_off:  int64 := rd32(buf, HDR_STRTAB_OFF);
-    var strtab_size: int64 := rd32(buf, HDR_STRTAB_SIZE);
-    var functab_off: int64 := rd32(buf, HDR_FUNCTAB_OFF);
-    var func_count:  int64 := rd32(buf, HDR_FUNC_COUNT);
-    var code_off:    int64 := rd32(buf, HDR_CODE_OFF);
-    var file_size:   int64 := rd32(buf, HDR_FILE_SIZE);
-
+fn ir_sections(buf: int64): void {
+    var so: int64 := rd32(buf, HDR_STRTAB_OFF);
+    var ss: int64 := rd32(buf, HDR_STRTAB_SIZE);
+    var fo: int64 := rd32(buf, HDR_FUNCTAB_OFF);
+    var fc: int64 := rd32(buf, HDR_FUNC_COUNT);
+    var coff: int64 := rd32(buf, HDR_CODE_OFF);
+    var fs: int64 := rd32(buf, HDR_RELOC_OFF);
     PrintStrLn("=== Sections ===");
     PrintStrLn("Idx Name      Offset      Size");
-    PrintStr("  0 .strtab   "); printHex8(strtab_off);
-    PrintStr("  "); PrintInt(strtab_size); PrintStr("\n");
-    PrintStr("  1 .functab  "); printHex8(functab_off);
-    PrintStr("  "); PrintInt(func_count * FUNC_DESC_SIZE); PrintStr("\n");
-    PrintStr("  2 .text     "); printHex8(code_off);
-    PrintStr("  "); PrintInt(file_size - code_off); PrintStr("\n");
-    PrintStr("\n");
+    PrintStr("  0 .strtab   "); printHexW(so, 8); PrintStr("  "); PrintInt(ss); PrintStr("\n");
+    PrintStr("  1 .functab  "); printHexW(fo, 8); PrintStr("  "); PrintInt(fc * FUNC_DESC_SIZE); PrintStr("\n");
+    PrintStr("  2 .text     "); printHexW(coff, 8); PrintStr("  "); PrintInt(fs - coff); PrintStr("\n\n");
 }
 
-// dumpSymbols: objdump -t — Funktions-Symboltabelle aus String- + Funktionstabelle.
-fn dumpSymbols(buf: int64): void {
-    var strtab_off:  int64 := rd32(buf, HDR_STRTAB_OFF);
-    var functab_off: int64 := rd32(buf, HDR_FUNCTAB_OFF);
-    var func_count:  int64 := rd32(buf, HDR_FUNC_COUNT);
-    var entry_idx:   int64 := rd32(buf, HDR_ENTRY_IDX);
-    var strtab:      int64 := buf + strtab_off;
-
+fn ir_symbols(buf: int64): void {
+    var so: int64 := rd32(buf, HDR_STRTAB_OFF);
+    var fo: int64 := rd32(buf, HDR_FUNCTAB_OFF);
+    var fc: int64 := rd32(buf, HDR_FUNC_COUNT);
+    var ei: int64 := rd32(buf, HDR_ENTRY_IDX);
+    var strtab: int64 := buf + so;
     PrintStrLn("=== Symbols (functions) ===");
-    PrintStrLn("Idx Name              Flags");
+    PrintStrLn("Idx Name");
     var i: int64 := 0;
-    while (i < func_count) {
-        var desc:     int64 := buf + functab_off + i * FUNC_DESC_SIZE;
-        var name_off: int64 := rd32(desc, FUNC_NAME_OFF);
+    while (i < fc) {
+        var desc: int64 := buf + fo + i * FUNC_DESC_SIZE;
         if (i < 10) { PrintStr("  "); } else { PrintStr(" "); }
         PrintInt(i); PrintStr(" ");
-        printName(strtab, name_off);
-        if (i == entry_idx) { PrintStr("   <entry>"); }
+        printName(strtab, rd32(desc, FUNC_NAME_OFF));
+        if (i == ei) { PrintStr("   <entry>"); }
         PrintStr("\n");
         i := i + 1;
     }
     PrintStr("\n");
 }
 
-// dumpHex: objdump -s — Hex+ASCII-Dump des Code-Bereichs.
-fn dumpHex(buf: int64): void {
-    var code_off:  int64 := rd32(buf, HDR_CODE_OFF);
-    var file_size: int64 := rd32(buf, HDR_FILE_SIZE);
-
+fn ir_hex(buf: int64): void {
+    var coff: int64 := rd32(buf, HDR_CODE_OFF);
+    var fs: int64 := rd32(buf, HDR_RELOC_OFF);
     PrintStrLn("=== Hex Dump: .text ===");
-    var off: int64 := code_off;
-    while (off < file_size) {
-        printHex8(off); PrintStr("  ");
-        // Hex-Spalte
+    var off: int64 := coff;
+    while (off < fs) {
+        printHexW(off, 8); PrintStr("  ");
         var j: int64 := 0;
         while (j < 16) {
-            if (off + j < file_size) {
-                PrintHexByte(peek8(buf + off + j)); PrintStr(" ");
-            } else {
-                PrintStr("   ");
-            }
+            if (off + j < fs) { PrintHexByte(peek8(buf + off + j)); PrintStr(" "); }
+            else { PrintStr("   "); }
             if (j == 7) { PrintStr(" "); }
             j := j + 1;
         }
-        // ASCII-Spalte
         PrintStr(" ");
         j := 0;
-        while (j < 16 && off + j < file_size) {
+        while (j < 16 && off + j < fs) {
             var c: int64 := peek8(buf + off + j);
-            if (c >= 32 && c < 127) { PrintChar(c); } else { PrintChar(46); }   // '.'
+            if (c >= 32 && c < 127) { PrintChar(c); } else { PrintChar(46); }
             j := j + 1;
         }
         PrintStr("\n");
@@ -170,117 +296,83 @@ fn dumpHex(buf: int64): void {
     PrintStr("\n");
 }
 
-// numDigits: Anzahl Dezimalstellen von n (>=0).
-fn numDigits(n: int64): int64 {
-    if (n == 0) { return 1; }
-    var d: int64 := 0;
-    var v: int64 := n;
-    while (v > 0) { d := d + 1; v := v / 10; }
-    return d;
-}
-
-// tableLookup: sucht id in einer TSV-Tabelle (tbuf, tlen) im Format "<zahl>\t<name>\n".
-// Gibt bei Treffer den Namen aus und liefert dessen Länge; sonst -1.
+// tableLookup: TSV "<num>\t<name>\n" lookup; prints name, returns length or -1.
 fn tableLookup(tbuf: int64, tlen: int64, id: int64): int64 {
-    if (tbuf == 0) { return -1; }
+    if (tbuf == 0) { return 0 - 1; }
     var p: int64 := 0;
     while (p < tlen) {
         var n: int64 := 0;
         var hasDigit: bool := false;
         while (p < tlen && peek8(tbuf + p) >= 48 && peek8(tbuf + p) <= 57) {
-            n := n * 10 + (peek8(tbuf + p) - 48);
-            p := p + 1;
-            hasDigit := true;
+            n := n * 10 + (peek8(tbuf + p) - 48); p := p + 1; hasDigit := true;
         }
         if (hasDigit && p < tlen && peek8(tbuf + p) == 9 && n == id) {
-            p := p + 1;                       // Tab überspringen
-            var cnt: int64 := 0;
+            p := p + 1; var cnt: int64 := 0;
             while (p < tlen && peek8(tbuf + p) != 10 && peek8(tbuf + p) != 9) {
-                PrintChar(peek8(tbuf + p));
-                p := p + 1;
-                cnt := cnt + 1;
+                PrintChar(peek8(tbuf + p)); p := p + 1; cnt := cnt + 1;
             }
             return cnt;
         }
-        while (p < tlen && peek8(tbuf + p) != 10) { p := p + 1; }   // Zeilenende
-        if (p < tlen) { p := p + 1; }                               // Newline
+        while (p < tlen && peek8(tbuf + p) != 10) { p := p + 1; }
+        if (p < tlen) { p := p + 1; }
     }
-    return -1;
+    return 0 - 1;
 }
 
-// printPad: füllt mit Leerzeichen bis Spaltenbreite width (mind. 1 Space).
 fn printPad(printed: int64, width: int64): void {
     var k: int64 := printed;
     if (k >= width) { PrintChar(32); return; }
     while (k < width) { PrintChar(32); k := k + 1; }
 }
 
-// dumpDisasm: objdump -d — Disassembly aller Funktionen (20-Byte-Instruktionen).
-fn dumpDisasm(buf: int64, opTab: int64, opLen: int64, biTab: int64, biLen: int64): void {
-    var strPoolOff:   int64 := rd32(buf, HDR_STRTAB_OFF);
-    var funcTableOff: int64 := rd32(buf, HDR_FUNCTAB_OFF);
-    var funcLen:      int64 := rd32(buf, HDR_FUNC_COUNT);
-    var instrOff:     int64 := rd32(buf, HDR_CODE_OFF);
-    var instrLen:     int64 := rd32(buf, HDR_FIELD6);
-    var strtab:       int64 := buf + strPoolOff;
-
+fn ir_disasm(buf: int64, opTab: int64, opLen: int64, biTab: int64, biLen: int64): void {
+    var so: int64 := rd32(buf, HDR_STRTAB_OFF);
+    var fo: int64 := rd32(buf, HDR_FUNCTAB_OFF);
+    var fc: int64 := rd32(buf, HDR_FUNC_COUNT);
+    var ioff: int64 := rd32(buf, HDR_CODE_OFF);
+    var ilen: int64 := rd32(buf, HDR_INSTR_LEN);
+    var strtab: int64 := buf + so;
     var fi: int64 := 0;
-    while (fi < funcLen) {
-        var fBase:      int64 := buf + funcTableOff + fi * FUNC_DESC_SIZE;
-        var nameOff:    int64 := rd32(fBase, 0x00);
+    while (fi < fc) {
+        var fBase:      int64 := buf + fo + fi * FUNC_DESC_SIZE;
         var firstInstr: int64 := rd32(fBase, 0x0C);
         var instrCount: int64 := rd32(fBase, 0x10);
-
-        PrintStr("=== Disassembly: ");
-        printName(strtab, nameOff);
-        PrintStrLn(" ===");
-
+        PrintStr("=== Disassembly: "); printName(strtab, rd32(fBase, 0x00)); PrintStrLn(" ===");
         var k: int64 := 0;
         while (k < instrCount) {
             var idx: int64 := firstInstr + k;
-            if (idx >= instrLen) { k := instrCount; }   // Schutz
+            if (idx >= ilen) { k := instrCount; }
             else {
-                var iBase: int64 := buf + instrOff + idx * 20;
+                var iBase: int64 := buf + ioff + idx * 20;
                 var op:   int64 := rd16(iBase, 0);
                 var dest: int64 := rd16(iBase, 2);
                 var a:    int64 := rd32(iBase, 4);
                 var b:    int64 := rd32(iBase, 8);
                 var imm:  int64 := peek64(iBase + 12);
-
-                // Instruktions-Index (rechtsbündig in 4 Spalten)
                 PrintStr("  ");
-                var idd: int64 := numDigits(idx);
-                var sp: int64 := idd;
+                var sp: int64 := numDigits(idx);
                 while (sp < 4) { PrintChar(32); sp := sp + 1; }
                 PrintInt(idx); PrintStr(": ");
-
-                // Opcode-Name (oder OP_<n>)
                 var nlen: int64 := tableLookup(opTab, opLen, op);
                 if (nlen < 0) { PrintStr("OP_"); PrintInt(op); nlen := 3 + numDigits(op); }
                 printPad(nlen, 16);
-
-                // Operanden
-                if (dest != 0xFFFF)     { PrintStr("r"); PrintInt(dest); PrintStr(" "); }
-                if (a != 0xFFFFFFFF)    { PrintStr("a="); PrintInt(a); PrintStr(" "); }
-                if (b != 0xFFFFFFFF)    { PrintStr("b="); PrintInt(b); PrintStr(" "); }
+                if (dest != 0xFFFF)  { PrintStr("r"); PrintInt(dest); PrintStr(" "); }
+                if (a != 0xFFFFFFFF) { PrintStr("a="); PrintInt(a); PrintStr(" "); }
+                if (b != 0xFFFFFFFF) { PrintStr("b="); PrintInt(b); PrintStr(" "); }
                 PrintStr("imm="); PrintInt(imm);
-
-                // op=80 CALL_BUILTIN → Builtin-Name aus imm
                 if (op == 80) {
                     PrintStr("  (");
                     var blen: int64 := tableLookup(biTab, biLen, imm);
                     if (blen < 0) { PrintStr("BUILTIN_"); PrintInt(imm); }
                     PrintStr(")");
                 }
-                // op=1 CONST_STR → String-Vorschau aus dem StringPool
                 if (op == 1) {
                     PrintStr("  \"");
-                    var sp2: int64 := strtab + imm;
-                    var cc: int64 := 0;
-                    while (cc < 32 && peek8(sp2) != 0 && peek8(sp2) != 10) {
-                        var ch: int64 := peek8(sp2);
+                    var s2: int64 := strtab + imm; var cc: int64 := 0;
+                    while (cc < 32 && peek8(s2) != 0 && peek8(s2) != 10) {
+                        var ch: int64 := peek8(s2);
                         if (ch >= 32 && ch < 127) { PrintChar(ch); } else { PrintChar(46); }
-                        sp2 := sp2 + 1; cc := cc + 1;
+                        s2 := s2 + 1; cc := cc + 1;
                     }
                     PrintStr("\"");
                 }
@@ -293,26 +385,28 @@ fn dumpDisasm(buf: int64, opTab: int64, opLen: int64, biTab: int64, biLen: int64
     }
 }
 
-// banner: Versions-/Copyright-Zeile im lyxc-Stil.
+// ── Banner / Usage ────────────────────────────────────────────────────────────
 fn banner(): void {
-    PrintStrLn("lbfdump 1.0 — Copyright (c) 2026 Andreas Röne. All rights reserved.");
+    PrintStrLn("lbfdump 1.1 — Copyright (c) 2026 Andreas Röne. All rights reserved.");
 }
 
 fn usage(): void {
     PrintStrLn("Usage: lbfdump [options] <file.lbf>");
-    PrintStrLn("  -f  --file-headers     LBF-Header (LYX!) ausgeben");
-    PrintStrLn("  -h  --section-headers  Sektions-Tabelle ausgeben");
-    PrintStrLn("  -t  --syms             Funktions-Symboltabelle ausgeben");
-    PrintStrLn("  -s  --full-contents    Hex-Dump des Code-Bereichs");
-    PrintStrLn("  -d  --disassemble      Disassembly der Instruktionen pro Funktion");
-    PrintStrLn("  -x  --all-headers      = -f -h -t");
+    PrintStrLn("  -f  --file-headers     Header / Genesis ausgeben");
+    PrintStrLn("  -h  --section-headers  Sektionen ausgeben");
+    PrintStrLn("  -p  --private          TLV-Pool (nur LYX! native: Caps/Intent/SectionMap)");
+    PrintStrLn("  -t  --syms             Symbol-/Funktionstabelle (nur LBF\\0 IR)");
+    PrintStrLn("  -s  --full-contents    Hex-Dump (Code bzw. Block-Payloads)");
+    PrintStrLn("  -d  --disassemble      Disassembly (LBF\\0 IR; LYX! native braucht Capstone)");
+    PrintStrLn("  -x  --all-headers      LYX!: -f -p -h | LBF\\0: -f -h -t");
     PrintStrLn("  -H  --help             Diese Hilfe");
-    PrintStrLn("Opcode-/Builtin-Tabellen: lbf_opcodes.tsv / lbf_builtins.tsv (CWD).");
+    PrintStrLn("Opcode-/Builtin-Tabellen (IR -d): lbf_opcodes.tsv / lbf_builtins.tsv (CWD).");
 }
 
 pub fn main(argc: int64, argv: pchar): int64 {
     var want_f: bool := false;
     var want_h: bool := false;
+    var want_p: bool := false;
     var want_t: bool := false;
     var want_s: bool := false;
     var want_d: bool := false;
@@ -324,66 +418,78 @@ pub fn main(argc: int64, argv: pchar): int64 {
     var argv_i: int64 := argv as int64;
     while (ai < argc) {
         var arg: int64 := peek64(argv_i + ai * 8);
-        if (peek8(arg) == 45) {                       // '-'
-            if (peek8(arg + 1) == 45) {               // long option "--..."
-                if (StrCmp(arg, "--file-headers" as int64) == 0)    { want_f := true; }
+        if (peek8(arg) == 45) {
+            if (peek8(arg + 1) == 45) {
+                if (StrCmp(arg, "--file-headers" as int64) == 0)         { want_f := true; }
                 else if (StrCmp(arg, "--section-headers" as int64) == 0) { want_h := true; }
-                else if (StrCmp(arg, "--syms" as int64) == 0)           { want_t := true; }
-                else if (StrCmp(arg, "--full-contents" as int64) == 0)  { want_s := true; }
-                else if (StrCmp(arg, "--disassemble" as int64) == 0)    { want_d := true; }
-                else if (StrCmp(arg, "--all-headers" as int64) == 0)    { want_f := true; want_h := true; want_t := true; }
-                else if (StrCmp(arg, "--help" as int64) == 0)           { usage(); return 0; }
-                else { PrintStr("lbfdump: unbekannte Option\n"); usage(); return 1; }
-            } else {                                  // short flags "-fht"
+                else if (StrCmp(arg, "--private" as int64) == 0)         { want_p := true; }
+                else if (StrCmp(arg, "--syms" as int64) == 0)            { want_t := true; }
+                else if (StrCmp(arg, "--full-contents" as int64) == 0)   { want_s := true; }
+                else if (StrCmp(arg, "--disassemble" as int64) == 0)     { want_d := true; }
+                else if (StrCmp(arg, "--all-headers" as int64) == 0)     { want_f := true; want_h := true; want_p := true; want_t := true; }
+                else if (StrCmp(arg, "--help" as int64) == 0)            { usage(); return 0; }
+                else { PrintStrLn("lbfdump: unbekannte Option"); usage(); return 1; }
+            } else {
                 var ci: int64 := 1;
                 while (peek8(arg + ci) != 0) {
                     var f: int64 := peek8(arg + ci);
-                    if      (f == 102) { want_f := true; }                       // 'f'
-                    else if (f == 104) { want_h := true; }                       // 'h'
-                    else if (f == 116) { want_t := true; }                       // 't'
-                    else if (f == 115) { want_s := true; }                       // 's'
-                    else if (f == 100) { want_d := true; }                       // 'd'
-                    else if (f == 120) { want_f := true; want_h := true; want_t := true; }  // 'x'
-                    else if (f == 72)  { usage(); return 0; }                     // 'H'
-                    else { PrintStr("lbfdump: unbekanntes Flag\n"); usage(); return 1; }
+                    if      (f == 102) { want_f := true; }
+                    else if (f == 104) { want_h := true; }
+                    else if (f == 112) { want_p := true; }
+                    else if (f == 116) { want_t := true; }
+                    else if (f == 115) { want_s := true; }
+                    else if (f == 100) { want_d := true; }
+                    else if (f == 120) { want_f := true; want_h := true; want_p := true; want_t := true; }
+                    else if (f == 72)  { usage(); return 0; }
+                    else { PrintStrLn("lbfdump: unbekanntes Flag"); usage(); return 1; }
                     ci := ci + 1;
                 }
             }
-        } else {
-            path := arg as pchar;
-        }
+        } else { path := arg as pchar; }
         ai := ai + 1;
     }
 
     if (path == 0 as pchar) { usage(); return 1; }
-    if (!want_f && !want_h && !want_t && !want_s && !want_d) { want_f := true; }   // Default: -f
+    if (!want_f && !want_h && !want_p && !want_t && !want_s && !want_d) { want_f := true; }
 
     var size: int64 := FileSize(path);
-    if (size <= 0) { PrintStr("lbfdump: kann Datei nicht lesen\n"); return 1; }
+    if (size <= 0) { PrintStrLn("lbfdump: kann Datei nicht lesen"); return 1; }
     var buf: int64 := FileReadAll(path) as int64;
-    if (buf == 0) { PrintStr("lbfdump: Lesefehler\n"); return 1; }
+    if (buf == 0) { PrintStrLn("lbfdump: Lesefehler"); return 1; }
 
-    if (!checkMagic(buf)) {
-        PrintStr("lbfdump: kein LYX!-Format (falsche Magic)\n");
-        return 1;
-    }
+    var fmt: int64 := detectFormat(buf);
+    if (fmt < 0) { PrintStrLn("lbfdump: unbekannte Magic (weder LYX! noch LBF\\0)"); return 1; }
 
-    if (want_f) { dumpFileHeader(buf); }
-    if (want_h) { dumpSections(buf); }
-    if (want_t) { dumpSymbols(buf); }
-    if (want_s) { dumpHex(buf); }
-    if (want_d) {
-        // Opcode-/Builtin-Tabellen aus CWD laden (optional — Fallback OP_/BUILTIN_).
-        var opTab: int64 := 0;
-        var opLen: int64 := 0;
-        var biTab: int64 := 0;
-        var biLen: int64 := 0;
-        var osz: int64 := FileSize("lbf_opcodes.tsv");
-        if (osz > 0) { opTab := FileReadAll("lbf_opcodes.tsv") as int64; opLen := osz; }
-        var bsz: int64 := FileSize("lbf_builtins.tsv");
-        if (bsz > 0) { biTab := FileReadAll("lbf_builtins.tsv") as int64; biLen := bsz; }
-        if (opTab == 0) { PrintStrLn("lbfdump: Warnung — lbf_opcodes.tsv nicht gefunden (OP_<n>-Fallback)"); }
-        dumpDisasm(buf, opTab, opLen, biTab, biLen);
+    if (fmt == 1) {
+        // LYX! native genesis
+        if (want_f) { nat_genesis(buf, size); }
+        if (want_p) { nat_tlv(buf); }
+        if (want_h) { nat_sections(buf, size); }
+        if (want_t) { PrintStrLn("=== Symbols ==="); PrintStrLn("  (LYX!-Genesis hat keine Symboltabelle)"); PrintStr("\n"); }
+        if (want_s) { nat_hex(buf, size); }
+        if (want_d) {
+            PrintStrLn("=== Disassembly ===");
+            PrintStrLn("  LYX! native = Maschinencode — Disassembly braucht Capstone (nicht verfuegbar).");
+            PrintStrLn("  Nutze -s fuer Hex-Dump der .text-Blocks.");
+            PrintStr("\n");
+        }
+    } else {
+        // LBF\0 IR bytecode
+        if (want_f) { ir_fileHeader(buf); }
+        if (want_h) { ir_sections(buf); }
+        if (want_t) { ir_symbols(buf); }
+        if (want_p) { PrintStrLn("=== TLV ==="); PrintStrLn("  (LBF\\0 IR hat keinen TLV-Pool)"); PrintStr("\n"); }
+        if (want_s) { ir_hex(buf); }
+        if (want_d) {
+            var opTab: int64 := 0; var opLen: int64 := 0;
+            var biTab: int64 := 0; var biLen: int64 := 0;
+            var osz: int64 := FileSize("lbf_opcodes.tsv");
+            if (osz > 0) { opTab := FileReadAll("lbf_opcodes.tsv") as int64; opLen := osz; }
+            var bsz: int64 := FileSize("lbf_builtins.tsv");
+            if (bsz > 0) { biTab := FileReadAll("lbf_builtins.tsv") as int64; biLen := bsz; }
+            if (opTab == 0) { PrintStrLn("lbfdump: Warnung — lbf_opcodes.tsv nicht gefunden (OP_<n>-Fallback)"); }
+            ir_disasm(buf, opTab, opLen, biTab, biLen);
+        }
     }
     return 0;
 }

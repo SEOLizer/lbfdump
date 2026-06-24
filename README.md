@@ -1,110 +1,113 @@
 # lbfdump
 
 An [objdump](https://sourceware.org/binutils/docs/binutils/objdump.html)-style
-inspector for **LBF IR bytecode** (magic `LYX!`) — the compact
-intermediate-representation container emitted by `lyxc --emit=lbf`.
+inspector for **LBF** binaries. It auto-detects the format by magic and parses
+both real LBF layouts:
 
-`lbfdump` is itself written in Lyx and compiles to a native Linux ELF, so it
-runs on the development host without LyxOS.
+| Magic | Format | Producer | Content |
+|-------|--------|----------|---------|
+| `LYX!` (4C 59 58 21) | **Native genesis container** | `lyxc --target=lyxos` | block-based machine-code executable |
+| `LBF\0` (4C 42 46 00) | **IR bytecode** | `lyxc --target=lyxos --emit=lbf` | compact IR (header + string pool + functions + 20-byte instructions) |
+
+`lbfdump` is written in Lyx and compiles to a native Linux ELF, so it runs on
+the development host without LyxOS.
+
+Layout constants are **imported from the compiler** (`src/std/lyxos/lbf_layout.lyx`:
+`LBF_H_*`, `GEN_P_*`, `LBF_TLV_*`, `LBF_SECT_*`, `LBF_ARCH_*`), so the tool cannot
+drift from the on-disk format. Output is cross-checked against the canonical
+reference dumper `src/tools/lbf/dumper.lyx`.
 
 ---
 
-## What it inspects
+## LYX! native genesis (Format C)
 
-`lyxc --target=lyxos --emit=lbf` produces an LBF artifact (magic `LYX!`): a
-compact IR bytecode container (header + string pool + function table +
-instruction array). This is distinct from the 4096-byte page-aligned native
-`LYX!` container with 64-byte block headers described in the LyxOS specs — that
-layout is separate and not regularly emitted today.
+Block-based: every 4096-byte block starts with a 64-byte header (`LBF_H_*`)
+followed by a 4032-byte payload. Block 0 carries the genesis payload at
+file + 64, with `GEN_P_*` offsets:
 
-`lbfdump` parses the LBF byte layout (verified against the compiler serializer
-`aurum/src/lbf_writer.lyx`; magic per project canon is `LYX!`):
+| Field | Offset (in payload) |
+|-------|---------------------|
+| `content_type` u8 | 0 |
+| `target_arch` u8 | 1 |
+| `entry_point` u64 | 4 |
+| `file_size` u32 | 12 |
+| `text/rodata/data/bss_blocks` u16 | 16 / 18 / 20 / 22 |
+| `stack_size` u32 | 24 |
+| `file_crc32c` u32 | 28 |
+| `compiler_name[16]` / `compiler_ver` / `compiled_at` / `uuid[16]` | 32 / 48 / 52 / 60 |
+| `source_sha256[32]` | 76 |
+| `tlv_offset` / `tlv_used` u16 | 108 / 110 |
+| **TLV pool** | 128 |
 
-```
-Header      64 bytes      magic + version + offsets
-StringPool  var           raw IR string buffer (verbatim)
-FuncTable   24 * n         function entries
-InstrArray  20 * n         packed instructions (one per IR instr)
-RelocTable  0 bytes        empty (Phase 1)
-```
+TLV entries are `tag u8 + len u16 + value[len]`. Known tags: `1` HUMAN_INTENT,
+`2` DEP_HASH_GRAPH, `3` SYM_INTERFACE, `4` ISA_EXTENSIONS, `5` CAPABILITIES,
+`6` SOURCE_MAP, `7` BUILD_MANIFEST, `8` LIFECYCLE, `9` SECTION_MAP
+(`bstart u32, bcount u16, type u8, prot u8`).
 
-| Field group        | Layout |
-|--------------------|--------|
-| **Header (64 B)**  | `magic "LYX!"` · `version u8` · `flags u16@6` · `entryIdx u32@8` · `strPoolOff u32@12` · `strLen u32@16` · `funcTableOff u32@20` · `funcLen u32@24` · `instrOff u32@28` · `instrLen u32@32` · `relocOff u32@36` |
-| **Func entry (24 B)** | `nameOff u32` · `nameLen u16` · `localCount u16` · `paramCount u16` · pad · `firstInstr u32` · `instrCount u32` · pad |
-| **Instruction (20 B)** | `opcode u16` · `dest u16` · `a u32` · `b u32` · `imm i64` |
+## LBF\0 IR bytecode (Format D)
 
-`dest = 0xFFFF` means no destination; `a`/`b = 0xFFFFFFFF` means unused.
-`imm` carries the constant, string offset, label id, function index, or
-builtin id depending on the opcode.
+`Header (64 B) + StringPool + FuncTable (24 B/entry) + InstrArray (20 B/instr)`.
+Instruction = `opcode u16 · dest u16 · a u32 · b u32 · imm i64`
+(`dest 0xFFFF` = none, `a`/`b 0xFFFFFFFF` = unused).
 
 ---
 
 ## Build
 
-Requires `lyxc` and the Lyx standard library (`aurum/src/std`).
-
 ```bash
 lyxc lbfdump.lyx -I /home/andreas/PhpstormProjects/aurum --target=linux -o lbfdump
 ```
 
-The compiled `lbfdump` binary and any `*.lbf` test artifacts are gitignored.
+The compiled binary and `*.lbf` artifacts are gitignored.
 
 ---
 
 ## Usage
 
 ```
-lbfdump [options] <file.lbf>
+lbfdump [options] <file>
 ```
 
-Flags follow GNU objdump conventions (short flags stack, e.g. `-fht`):
+Flags follow GNU objdump conventions and stack (e.g. `-fph`). Behaviour adapts
+to the detected format:
 
-| Flag | Long              | Description |
-|------|-------------------|-------------|
-| `-f` | `--file-headers`    | LBF header (magic, version, entry index, function count, code offset, size) |
-| `-h` | `--section-headers` | Derived section table (`.strtab` / `.functab` / `.text`) |
-| `-t` | `--syms`            | Function symbol table (index, name, `<entry>` marker) |
-| `-s` | `--full-contents`   | Hex + ASCII dump of the code region |
-| `-d` | `--disassemble`     | Disassemble instructions per function |
-| `-x` | `--all-headers`     | = `-f -h -t` |
-| `-H` | `--help`            | Help |
+| Flag | Long | LYX! native | LBF\0 IR |
+|------|------|-------------|----------|
+| `-f` | `--file-headers`    | genesis header + provenance | IR header |
+| `-h` | `--section-headers` | block inventory (.text/.rodata/.data/.bss) | section table |
+| `-p` | `--private`         | TLV pool (caps, intent, section maps, …) | — |
+| `-t` | `--syms`            | — | function symbol table |
+| `-s` | `--full-contents`   | hex dump of block payloads | hex dump of code |
+| `-d` | `--disassemble`     | needs Capstone (native code) — use `-s` | IR disassembly |
+| `-x` | `--all-headers`     | `-f -p -h` | `-f -h -t` |
+| `-H` | `--help`            | help | help |
 
 With no flag, defaults to `-f`.
 
----
+### IR disassembly
 
-## Disassembler
+For LBF\0 files, `-d` resolves opcode and builtin names from external tables
+(`lbf_opcodes.tsv`, `lbf_builtins.tsv`, loaded from the working directory).
+The LBF builtin id space is append-only, so these are data files rather than
+hardcoded; missing tables fall back to `OP_<n>` / `BUILTIN_<n>`.
 
-`-d` decodes each function's `instrArray[firstInstr .. firstInstr+instrCount]`
-(20 bytes per instruction) into `opcode dest, a, b, imm` form.
-
-Opcode and builtin names come from **external lookup tables**, not hardcoded —
-the LBF builtin id space is append-only and grows continuously, so embedding a
-snapshot would rot:
-
-- `lbf_opcodes.tsv` — IR opcodes (`IRO_*`), from `aurum/src/ir.lyx`
-- `lbf_builtins.tsv` — `CALL_BUILTIN` ids, from `aurum/src/ir_lower.lyx`
-
-Both use the format `<number>\t<name>\n`. They are loaded from the current
-working directory. If a table is missing, `lbfdump` warns and falls back to
-`OP_<n>` / `BUILTIN_<n>`, so disassembly still works.
-
-For `op = 80` (`CALL_BUILTIN`) the builtin name is resolved from `imm`; for
-`op = 1` (`CONST_STR`) `imm` is a string-pool offset and a preview is shown.
-
-### Example
+### Examples
 
 ```
+$ lbfdump -fph hello.lyxnative
+=== LBF Genesis (LYX! native) ===
+Magic:        LYX! (4C 59 58 21)
+Target arch:  x86-64
+Entry point:  0x0000000000400000
+File size:    8192 bytes (2 blocks)
+...
+=== TLV Pool ===
+  [0x05] Capabilities: 0x0000000000000000 (none)
+  [0x09] Section Map: .text start=1 count=1 (R/X)
+
 $ lbfdump -d hello.lbf
 === Disassembly: main ===
-   0: CONST_STR       r4 imm=5  "hello"
-   1: STORE_LOCAL     r0 a=4 imm=0
-   2: CONST_INT       r5 imm=5
-   3: STORE_LOCAL     r1 a=5 imm=0
    4: CALL_BUILTIN    r3 imm=1  (PrintStr)
-   5: CONST_INT       r6 imm=0
-   ...
 ```
 
 ---
@@ -113,22 +116,22 @@ $ lbfdump -d hello.lbf
 
 | Phase | Scope | Status |
 |-------|-------|--------|
-| 1 | `-f` / `-h` / `-t` / `-s` / `-x` (header + metadata) | done |
-| 2 | `-d` disassembly (external opcode/builtin tables) | done |
+| 1 | Header + metadata (`-f`/`-h`/`-t`/`-s`/`-x`) | done |
+| 2 | IR disassembly (`-d`, external tables) | done |
+| 3 | LYX! native genesis (magic dispatch, `-f`/`-p`/`-h`/`-s`) | done — verified vs `lbf_dump` |
 
 ### Not yet done
 
-- TSV generator script (regenerate tables from `ir.lyx` / `ir_lower.lyx`).
-- Complete builtin table for ids 72–171 (emitted via a3id, not as literals).
-- `--opcodes` / `--builtins` flags for alternative table paths.
-- `LYX!` native container support + Capstone for native machine code.
+- Native `-d` disassembly (x86-64 / ARM64 machine code) — needs Capstone.
+- CRC32C verification of genesis / blocks (needs the compiler's crc module).
+- IR builtin table ids 72–171 (emitted via a3id, not as literals).
 
 ---
 
 ## Layout
 
 ```
-lbfdump.lyx        source (Lyx)
+lbfdump.lyx        source (Lyx) — magic dispatch + both parsers
 lbf_opcodes.tsv    IR opcode id -> name
-lbf_builtins.tsv   CALL_BUILTIN id -> name
+lbf_builtins.tsv   IR CALL_BUILTIN id -> name
 ```
