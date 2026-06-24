@@ -1,0 +1,10 @@
+# Kompiliertes Binary (lyxc-Output)
+/lbfdump
+
+# LBF-Build-Artefakte / Test-Samples
+*.lbf
+
+# lyxc-Zwischendateien
+*.lyu
+*.o
+a.out
