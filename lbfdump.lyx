@@ -293,9 +293,14 @@ fn dumpDisasm(buf: int64, opTab: int64, opLen: int64, biTab: int64, biLen: int64
     }
 }
 
+// banner: Versions-/Copyright-Zeile im lyxc-Stil.
+fn banner(): void {
+    PrintStrLn("lbfdump 1.0 — Copyright (c) 2026 Andreas Röne. All rights reserved.");
+}
+
 fn usage(): void {
     PrintStrLn("Usage: lbfdump [options] <file.lbf>");
-    PrintStrLn("  -f  --file-headers     LBF\\0-Header ausgeben");
+    PrintStrLn("  -f  --file-headers     LBF-Header (LYX!) ausgeben");
     PrintStrLn("  -h  --section-headers  Sektions-Tabelle ausgeben");
     PrintStrLn("  -t  --syms             Funktions-Symboltabelle ausgeben");
     PrintStrLn("  -s  --full-contents    Hex-Dump des Code-Bereichs");
@@ -312,6 +317,8 @@ pub fn main(argc: int64, argv: pchar): int64 {
     var want_s: bool := false;
     var want_d: bool := false;
     var path:   pchar := 0 as pchar;
+
+    banner();
 
     var ai: int64 := 1;
     var argv_i: int64 := argv as int64;
