@@ -2,8 +2,8 @@
 /// Liest den Header, die String-Tabelle, die Funktionstabelle und den Code-Bereich.
 /// Phase 1: Header + Metadaten (kein Disassembler). Flags objdump-konform.
 //
-// LBF\0-Header-Layout (reverse-engineered, lyxc 1.0.2C --emit=lbf, kein offizielle Spec):
-//   0x00  char[4]  magic        "LBF\0" (4C 42 46 00)
+// LBF-Header-Layout (verifiziert gegen aurum/src/lbf_writer.lyx):
+//   0x00  char[4]  magic        "LYX!" (4C 59 58 21)
 //   0x04  u32      version      = 1
 //   0x08  u32      entry_idx    Index der Entry-Funktion (main) in der Funktionstabelle
 //   0x0C  u32      strtab_off   Offset String-Tabelle (immer 0x40)
@@ -24,9 +24,9 @@ import src.std.io;
 import src.std.string;
 
 con LBF_MAGIC_0: int64 := 0x4C;   // 'L'
-con LBF_MAGIC_1: int64 := 0x42;   // 'B'
-con LBF_MAGIC_2: int64 := 0x46;   // 'F'
-con LBF_MAGIC_3: int64 := 0x00;   // '\0'
+con LBF_MAGIC_1: int64 := 0x59;   // 'Y'
+con LBF_MAGIC_2: int64 := 0x58;   // 'X'
+con LBF_MAGIC_3: int64 := 0x21;   // '!'
 
 con HDR_VERSION:     int64 := 0x04;
 con HDR_ENTRY_IDX:   int64 := 0x08;
@@ -83,7 +83,7 @@ fn printName(strtab: int64, off: int64): void {
 // dumpFileHeader: objdump -f — Genesis/Header-Felder des LBF\0-Containers.
 fn dumpFileHeader(buf: int64): void {
     PrintStrLn("=== LBF File Header ===");
-    PrintStr("Magic:        LBF\\0 (4C 42 46 00)\n");
+    PrintStr("Magic:        LYX! (4C 59 58 21)\n");
     PrintStr("Version:      "); PrintInt(rd32(buf, HDR_VERSION)); PrintStr("\n");
     PrintStr("Entry index:  "); PrintInt(rd32(buf, HDR_ENTRY_IDX)); PrintStr("\n");
     PrintStr("Functions:    "); PrintInt(rd32(buf, HDR_FUNC_COUNT)); PrintStr("\n");
@@ -357,7 +357,7 @@ pub fn main(argc: int64, argv: pchar): int64 {
     if (buf == 0) { PrintStr("lbfdump: Lesefehler\n"); return 1; }
 
     if (!checkMagic(buf)) {
-        PrintStr("lbfdump: kein LBF\\0-Format (falsche Magic)\n");
+        PrintStr("lbfdump: kein LYX!-Format (falsche Magic)\n");
         return 1;
     }
 
